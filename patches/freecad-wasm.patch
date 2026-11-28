@@ -1,0 +1,369 @@
+--- a/cMake/FindOCC.cmake
++++ b/cMake/FindOCC.cmake
+@@ -122,7 +122,8 @@ if (OCC_FOUND)
+             TKLCAF
+             TKVCAF
+             TKCDF
+-            TKMeshVS
++            # TKMeshVS (OCCT mesh visualization) is not built in the minimal wasm
++            # OCCT and is unused by FreeCAD -- mesh display goes through Coin.
+             TKService
+             TKV3d
+             TKRWMesh
+--- a/cMake/FreeCAD_Helpers/CompilerChecksAndSetups.cmake
++++ b/cMake/FreeCAD_Helpers/CompilerChecksAndSetups.cmake
+@@ -75,7 +75,7 @@ macro(CompilerChecksAndSetups)
+                 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--no-undefined")
+             endif()
+         else(BUILD_DYNAMIC_LINK_PYTHON)
+-            if(CMAKE_COMPILER_IS_CLANGXX)
++            if(CMAKE_COMPILER_IS_CLANGXX AND NOT EMSCRIPTEN)
+                 if(APPLE)
+                     set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-undefined,dynamic_lookup")
+                 elseif(UNIX)
+--- a/cMake/FreeCAD_Helpers/SetupQt.cmake
++++ b/cMake/FreeCAD_Helpers/SetupQt.cmake
+@@ -90,10 +90,8 @@ configure_file(${CMAKE_SOURCE_DIR}/src/Q
+ configure_file(${CMAKE_SOURCE_DIR}/src/QtWidgets.h.cmake ${CMAKE_BINARY_DIR}/src/QtWidgets.h)
+ 
+ function(qt_find_and_add_translation _qm_files _tr_dir _qm_dir)
+-    file(GLOB _ts_files ${_tr_dir})
+-    set_source_files_properties(${_ts_files} PROPERTIES OUTPUT_LOCATION ${_qm_dir})
+-    qt_add_translation("${_qm_files}" ${_ts_files})
+-    set("${_qm_files}" "${${_qm_files}}" PARENT_SCOPE)
++    # wasm headless: skip translation (.ts->.qm) generation entirely.
++    set("${_qm_files}" "" PARENT_SCOPE)
+ endfunction()
+ 
+ function(qt_create_resource_file outfile)
+--- a/src/3rdParty/CMakeLists.txt
++++ b/src/3rdParty/CMakeLists.txt
+@@ -6,7 +6,11 @@ endif()
+ add_subdirectory(lazy_loader)
+ 
+ if(NOT FREECAD_USE_EXTERNAL_E57FORMAT)
+-    add_subdirectory(libE57Format)
++    # wasm: libE57Format (E57 point-cloud) has no emscripten platform branch
++    # and is unused in the headless Part build. Skip it there.
++    if(BUILD_POINTS OR BUILD_IMPORT)
++        add_subdirectory(libE57Format)
++    endif()
+ endif()
+ 
+ if(BUILD_MATERIAL_EXTERNAL)
+--- a/src/App/Application.cpp
++++ b/src/App/Application.cpp
+@@ -260,6 +260,11 @@
+ Application::Application(std::map<std::string,std::string> &mConfig)
+   : _mConfig(mConfig)
+ {
++    // FCWEB: boot-failure forensics. The startup exception pointed at an Application
++    // whose parameter map iterated as garbage -- these prints (ctor, destruct, failed
++    // lookup) say in one run whether the object queried later is the one built here,
++    // a freed one, or null. stderr reaches the page directly.
++    fprintf(stderr, "[fcweb] App::Application ctor this=%p\n", static_cast<void*>(this));
+     mpcPramManager["System parameter"] = _pcSysParamMngr;
+     mpcPramManager["User parameter"] = _pcUserParamMngr;
+ 
+@@ -1293,7 +1298,10 @@
+ 
+     // is there a path separator ?
+     if (pos == std::string::npos) {
+-        throw Base::ValueError("Application::GetParameterGroupByPath() no parameter set name specified");
++        // FCWEB: name the offending path; the bare message costs a debugging cycle
++        // in the browser.
++        throw Base::ValueError(std::string("Application::GetParameterGroupByPath()"
++                                           " no parameter set name in \"") + sName + "\"");
+     }
+     // assigning the parameter set name
+     cTemp.assign(cName,0,pos);
+@@ -1301,8 +1309,19 @@
+ 
+     // test if name is valid
+     const auto It = mpcPramManager.find(cTemp);
+-    if (It == mpcPramManager.end())
+-        throw Base::ValueError("Application::GetParameterGroupByPath() unknown parameter set name specified");
++    if (It == mpcPramManager.end()) {
++        // FCWEB: print identity BEFORE touching the map further. "User parameter" is
++        // inserted unconditionally by the ctor, so a miss means this object is not a
++        // live Application. (An earlier diagnostic iterated the map into the message:
++        // on the corrupt object it appended empty-quoted keys until the 2 GB heap
++        // died. Nothing that walks the map belongs here.)
++        fprintf(stderr, "[fcweb] GetParameterGroupByPath MISS set=%s path=%s"
++                        " this=%p singleton=%p mapsize=%zu\n",
++                cTemp.c_str(), sName, static_cast<void*>(this),
++                static_cast<void*>(_pcSingleton), mpcPramManager.size());
++        throw Base::ValueError(std::string("Application::GetParameterGroupByPath()"
++                               " unknown parameter set \"") + cTemp + "\" in \"" + sName + "\"");
++    }
+ 
+     return It->second->GetGroup(cName.c_str());
+ }
+@@ -1667,6 +1686,10 @@
+ 
+ void Application::destruct()
+ {
++    // FCWEB: see the ctor print. If this ever appears before the failed lookup, the
++    // teardown-during-startup theory is back on.
++    fprintf(stderr, "[fcweb] App::Application::destruct() singleton=%p\n",
++            static_cast<void*>(_pcSingleton));
+     // saving system parameter
+     if (_pcSysParamMngr->IgnoreSave()) {
+         Base::Console().warning("Discard system parameter\n");
+@@ -1757,7 +1757,7 @@ static void freecadNewHandler ()
+ }
+ #endif
+ 
+-#if defined(FC_OS_LINUX)
++#if defined(FC_OS_LINUX) && !defined(FC_OS_EMSCRIPTEN)
+ #include <execinfo.h>
+ #include <dlfcn.h>
+ #include <cxxabi.h>
+@@ -1814,7 +1814,7 @@ void printBacktrace(size_t skip=0)
+ 
+ void segmentation_fault_handler(int sig)
+ {
+-#if defined(FC_OS_LINUX)
++#if defined(FC_OS_LINUX) && !defined(FC_OS_EMSCRIPTEN)
+     (void)sig;
+     std::cerr << "Program received signal SIGSEGV, Segmentation fault.\n";
+     printBacktrace(2);
+@@ -1898,7 +1898,9 @@ void Application::init(int argc, char **
+         std::signal(SIGABRT,segmentation_fault_handler);
+         std::set_terminate(unhandled_exception_handler);
+            ::set_unexpected(unexpection_error_handler);
+-#elif defined(FC_OS_LINUX)
++// wasm: signal handlers invoke ___call_sighandler -> getWasmTableEntry(fp),
++// which errors on the invalid handler fp; signals are not usable in wasm.
++#elif defined(FC_OS_LINUX) && !defined(FC_OS_EMSCRIPTEN)
+         std::signal(SIGSEGV,segmentation_fault_handler);
+ #endif
+ #if defined(FC_SE_TRANSLATOR)
+@@ -3058,7 +3060,13 @@ namespace {
+ QString getUserHome()
+ {
+     QString path;
+-#if defined(FC_OS_LINUX) || defined(FC_OS_CYGWIN) || defined(FC_OS_BSD) || defined(FC_OS_MACOSX)
++#if defined(FC_OS_EMSCRIPTEN)
++    // wasm has no passwd database; use $HOME (or a sane default).
++    {
++        const char* home = getenv("HOME");
++        path = QString::fromUtf8(home ? home : "/home/web_user");
++    }
++#elif defined(FC_OS_LINUX) || defined(FC_OS_CYGWIN) || defined(FC_OS_BSD) || defined(FC_OS_MACOSX)
+     // Default paths for the user specific stuff
+     struct passwd pwd;
+     struct passwd *result;
+@@ -3171,7 +3179,26 @@ std::filesystem::path findPath(const QSt
+     // In order to write to our data path, we must create some directories, first.
+     if (create && !std::filesystem::exists(appData) && !Py_IsInitialized()) {
+         try {
++#if defined(FC_OS_EMSCRIPTEN)
++            // create_directories reports ENOTSUP under emscripten NODERAWFS;
++            // plain mkdir works, so build the path one component at a time.
++            {
++                const std::string full = appData.string();
++                std::string cur;
++                for (std::string::size_type i = 0; i <= full.size(); ++i) {
++                    if (i == full.size() || full[i] == '/') {
++                        if (cur.size() > 1) {
++                            ::mkdir(cur.c_str(), 0777);
++                        }
++                    }
++                    if (i < full.size()) {
++                        cur += full[i];
++                    }
++                }
++            }
++#else
+             std::filesystem::create_directories(appData);
++#endif
+         } catch (const std::filesystem::filesystem_error& e) {
+             throw Base::FileSystemError("Could not create directories. Failed with: " + e.code().message());
+         }
+@@ -3351,7 +3378,16 @@ std::string Application::FindHomePath(co
+     // Python interpreter is already initialized.
+     std::string absPath;
+     std::string homePath;
++#if defined(FC_OS_EMSCRIPTEN)
++    // wasm has no /proc/self/exe; use a fixed (env-overridable) install prefix.
++    {
++        const char* h = getenv("FREECAD_WASM_HOME");
++        absPath = (h ? std::string(h) : std::string("/freecad")) + "/bin/FreeCADCmd";
++    }
++    if (true) {
++#else
+     if (Py_IsInitialized()) {
++#endif
+         // Note: realpath is known to cause a buffer overflow because it
+         // expands the given path to an absolute path of unknown length.
+         // Even setting PATH_MAX does not necessarily solve the problem
+@@ -3388,7 +3424,16 @@ std::string Application::FindHomePath(co
+     // Python interpreter is already initialized.
+     std::string absPath;
+     std::string homePath;
++#if defined(FC_OS_EMSCRIPTEN)
++    // wasm has no /proc/self/exe; use a fixed (env-overridable) install prefix.
++    {
++        const char* h = getenv("FREECAD_WASM_HOME");
++        absPath = (h ? std::string(h) : std::string("/freecad")) + "/bin/FreeCADCmd";
++    }
++    if (true) {
++#else
+     if (Py_IsInitialized()) {
++#endif
+         // Note: realpath is known to cause a buffer overflow because it
+         // expands the given path to an absolute path of unknown length.
+         // Even setting PATH_MAX does not necessarily solve the problem
+--- a/src/Base/Tools.cpp
++++ b/src/Base/Tools.cpp
+@@ -301,10 +301,18 @@ std::string Base::Tools::joinList(const
+ 
+ std::string Base::Tools::currentDateTimeString()
+ {
++#if defined(__EMSCRIPTEN__)
++    // Qt for WebAssembly is built without the timezone feature -- it needs a tz database
++    // the browser does not provide -- so QTimeZone has no systemTimeZone(). Nothing is
++    // lost by dropping the conversion: currentDateTime() already returns local time here,
++    // so toTimeZone(systemTimeZone()) would be a no-op even where it compiles.
++    return QDateTime::currentDateTime().toString(Qt::ISODate).toStdString();
++#else
+     return QDateTime::currentDateTime()
+         .toTimeZone(QTimeZone::systemTimeZone())
+         .toString(Qt::ISODate)
+         .toStdString();
++#endif
+ }
+ 
+ std::vector<std::string> Base::Tools::splitSubName(const std::string& subname)
+--- a/src/FCConfig.h
++++ b/src/FCConfig.h
+@@ -57,6 +57,14 @@
+ #   ifndef FC_OS_MACOSX
+ #   define FC_OS_MACOSX
+ #   endif
++#elif defined(__EMSCRIPTEN__)
++// WebAssembly via Emscripten: POSIX-like, treat as Linux for FreeCAD's purposes.
++#   ifndef FC_OS_LINUX
++#   define FC_OS_LINUX
++#   endif
++#   ifndef FC_OS_EMSCRIPTEN
++#   define FC_OS_EMSCRIPTEN
++#   endif
+ #elif defined(linux) || defined(__linux) || defined(__linux__) || defined(__GLIBC__)
+ #   ifndef FC_OS_LINUX
+ #   define FC_OS_LINUX
+--- a/src/Mod/Sketcher/App/planegcs/GCS.cpp
++++ b/src/Mod/Sketcher/App/planegcs/GCS.cpp
+@@ -4901,6 +4901,12 @@ int System::diagnose(Algorithm alg)
+         // identifyDependentParametersDenseQR(J, jacobianconstraintmap, pdiagnoselist, true)
+         //
+         auto fut = std::async(
++#if defined(__EMSCRIPTEN__)
++            // wasm: a default-policy async may spawn a pthread that the main
++            // thread then wait()s on before the pool can start it. deferred runs
++            // the task inline at wait(), which is also console-safe.
++            std::launch::deferred,
++#endif
+             &System::identifyDependentParametersDenseQR,
+             this,
+             J,
+@@ -4978,6 +4984,12 @@ int System::diagnose(Algorithm alg)
+         // std::async(std::launch::deferred,&System::identifyDependentParametersSparseQR, this,
+         // J, jacobianconstraintmap, pdiagnoselist, false);
+         auto fut = std::async(
++#if defined(__EMSCRIPTEN__)
++            // wasm: a default-policy async may spawn a pthread that the main
++            // thread then wait()s on before the pool can start it. deferred runs
++            // the task inline at wait(), which is also console-safe.
++            std::launch::deferred,
++#endif
+             &System::identifyDependentParametersSparseQR,
+             this,
+             J,
+--- a/src/App/ApplicationDirectories.cpp
++++ b/src/App/ApplicationDirectories.cpp
+@@ -353,6 +353,10 @@
+     fs::path path;
+ #if defined(FC_OS_LINUX) || defined(FC_OS_CYGWIN) || defined(FC_OS_BSD) || defined(FC_OS_MACOSX)
+     // Default paths for the user-specific stuff
++#if defined(FC_OS_EMSCRIPTEN)
++    // FCWEB: no passwd database in the browser.
++    return Base::FileInfo::stringToPath(std::string("/home/web_user"));
++#endif
+     struct passwd pwd {};
+     struct passwd *result {};
+     constexpr std::size_t bufferLength = 16384;
+@@ -667,7 +671,19 @@
+     // Python interpreter is already initialized.
+     std::string absPath;
+     std::string homePath;
++#if defined(FC_OS_EMSCRIPTEN)
++    // FCWEB: wasm has no /proc/self/exe, and Python is not initialized when this
++    // runs, so the readlink branch throws "Cannot determine the absolute path of
++    // the executable" out of App::Application::init. 1.1 relocated FindHomePath
++    // here; the port had fixed it at its old Application.cpp location only.
++    {
++        const char* h = getenv("FREECAD_WASM_HOME");
++        absPath = (h ? std::string(h) : std::string("/freecad")) + "/bin/FreeCADCmd";
++    }
++    if (true) {
++#else
+     if (Py_IsInitialized()) {
++#endif
+         // Note: `realpath` is known to cause a buffer overflow because it
+         // expands the given path to an absolute path of unknown length.
+         // Even setting PATH_MAX does not necessarily solve the problem
+@@ -707,7 +723,19 @@
+     // Python interpreter is already initialized.
+     std::string absPath;
+     std::string homePath;
++#if defined(FC_OS_EMSCRIPTEN)
++    // FCWEB: wasm has no /proc/self/exe, and Python is not initialized when this
++    // runs, so the readlink branch throws "Cannot determine the absolute path of
++    // the executable" out of App::Application::init. 1.1 relocated FindHomePath
++    // here; the port had fixed it at its old Application.cpp location only.
++    {
++        const char* h = getenv("FREECAD_WASM_HOME");
++        absPath = (h ? std::string(h) : std::string("/freecad")) + "/bin/FreeCADCmd";
++    }
++    if (true) {
++#else
+     if (Py_IsInitialized()) {
++#endif
+         // Note: `realpath` is known to cause a buffer overflow because it
+         // expands the given path to an absolute path of unknown length.
+         // Even setting PATH_MAX does not necessarily solve the problem
+diff --git a/src/Mod/AddonManager/NetworkManager.py b/src/Mod/AddonManager/NetworkManager.py
+--- a/src/Mod/Sketcher/App/GeoEnum.h
++++ b/src/Mod/Sketcher/App/GeoEnum.h
+@@ -162,6 +162,19 @@ constexpr const GeoElementId GeoElementI
+ constexpr const GeoElementId GeoElementId::VAxis = GeoElementId(GeoEnum::VAxis, PointPos::none);
+ #endif
+ 
++// FCWEB: a free operator< with the ordering the std::less specialisation below has always
++// had. libc++ from LLVM 20 on rewrites std::map's std::less<Key> into std::less<void> on
++// its emplace and find paths, so the specialisation is bypassed there and `lhs < rhs` has
++// to compile on its own:
++//     lazy_synth_three_way_comparator.h:45: no matching function for call to object of
++//     type 'const std::less<void>'
++// The specialisation now delegates to this, so there is one definition of the order.
++inline bool operator<(const GeoElementId& lhs, const GeoElementId& rhs)
++{
++    return (lhs.GeoId != rhs.GeoId) ? (lhs.GeoId < rhs.GeoId)
++                                    : (static_cast<int>(lhs.Pos) < static_cast<int>(rhs.Pos));
++}
++
+ }  // namespace Sketcher
+ 
+ namespace std
+@@ -171,8 +184,7 @@ struct less<Sketcher::GeoElementId>
+ {
+     bool operator()(const Sketcher::GeoElementId& lhs, const Sketcher::GeoElementId& rhs) const
+     {
+-        return (lhs.GeoId != rhs.GeoId) ? (lhs.GeoId < rhs.GeoId)
+-                                        : (static_cast<int>(lhs.Pos) < static_cast<int>(rhs.Pos));
++        return lhs < rhs;
+     }
+ };
+ }  // namespace std

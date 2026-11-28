@@ -1,0 +1,15 @@
+# FreeCAD's engine for the browser built from this folder alone (the TwinWorks/freecad-wasm repository; in the TwinWorks repository,
+# its engine-wasm folder), from the folder itself:
+#   docker build -f Dockerfile.standalone -o dist .            (--build-arg JOBS=<n>: parallel compiles in each stage)
+# writes dist/FreeCADHeadless.{js,wasm,data} and build.json (their sizes and sha256): the same build as Dockerfile's, from the same
+# pins, with no file of the TwinWorks app and nothing published (LICENSES.md, "Building it on its own"). Ubuntu under it is pinned by
+# its digest (its apt packages are host tools only), every source the engine is compiled from by its checksum or commit.
+ARG UBUNTU=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+FROM ${UBUNTU} AS build
+ARG JOBS=
+COPY build.sh pin.sh force-static.cmake fcw_inittab.cpp fcw_entry.cpp /src/engine-wasm/
+COPY patches /src/engine-wasm/patches
+RUN JOBS=${JOBS} /src/engine-wasm/build.sh /out
+
+FROM scratch
+COPY --from=build /out/FreeCADHeadless.js /out/FreeCADHeadless.wasm /out/FreeCADHeadless.data /out/build.json /

@@ -1,0 +1,12 @@
+# compute/design/py's files the browser's CAD worker runs, the only ones engine-wasm/publish.py ships (LICENSES.md, "What the browser
+# receives"): main.py and its loader, and the ops modules of the CAD ops the browser applies itself (Part, Sketcher, PartDesign:
+# create, set, delete, move, sketch, param). Derived from an import trace of a worker session (compute's plate revision and SO-101:
+# open, apply with the view's mesh and the changed parts' prints, a provisional batch and its undo, the prints), whose answers equal
+# those of a session with every module of compute/design/py. Not the network package: it needs NumPy, which the browser lacks; a
+# design with a surface it builds goes to compute (engine.ts _fcw_local).
+main.py
+main_module.py
+ops_params.py
+ops_part.py
+ops_sketch.py
+ops_surface.py
